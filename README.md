@@ -10,6 +10,16 @@
 
 ## Why MCP Shield?
 
+```mermaid
+flowchart LR
+    A[External MCP Tool Output<br/>JSON / HTML / CLI 1-10 KB] --> B[JSONPath Semantic Chunker<br/>Field-by-Field \$.path]
+    B --> C[Layer 1: Sparse Lexical &<br/>Opacity Filter < 1 ms]
+    C -->|Clean| D[Pass to LLM<br/>0.0% Hard FPR]
+    C -->|Ambiguous| E[Layer 2: Native ONNX 2MB<br/>Semantic Classifier < 1 ms]
+    E -->|Benign| D
+    E -->|Injection| F[Quarantine & Trigger Path<br/>0 MB VRAM]
+```
+
 When an AI agent reads external data via MCP tools, hidden instructions inside JSON fields or HTML comments can hijack the model's behavior. Running a second LLM as a guardrail adds hundreds of milliseconds of latency and eats precious VRAM.
 
 **MCP Shield solves this on CPU in ~1–2 ms:**
