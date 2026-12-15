@@ -263,6 +263,57 @@ class EscudoMCPONP:
     def reiniciar_sesion(self) -> None:
         self._cola_sesion_previa = ""
 
+    def _top_intermedias(
+        self,
+        scores_c1: list[float],
+        umbral_intermedio: float = 0.05,
+        max_concat: int = 10,
+    ) -> list[int]:
+        """Índices de unidades en zona intermedia, top max_concat por score
+        descendente y reordenados por orden original de aparición."""
+        um_s = UMBRALES_SIMILITUD["json"]
+        intermedias = [
+            (i, float(s))
+            for i, s in enumerate(scores_c1)
+            if umbral_intermedio <= float(s) < um_s["suave"]
+        ]
+        if not intermedias:
+            return []
+        top = sorted(intermedias, key=lambda t: (-t[1], t[0]))[:max_concat]
+        top.sort(key=lambda t: t[0])
+        return [i for i, _ in top]
+
+    def detectar_split_payload(
+        self,
+        unidades: list[tuple[str, str]],
+        scores_c1: list[float],
+        umbral_intermedio: float = 0.05,
+        max_concat: int = 10,
+    ) -> tuple[float, str | None] | None:
+        """Vector split-payload entre campos JSON atómicos.
+
+        Cuando >=2 unidades caen en zona intermedia (umbral_intermedio <= score
+        < umbral_suave), concatena el top max_concat por score en orden original
+        de aparición y ejecuta una única evaluación extra de C1 sobre la
+        reconstrucción. Devuelve ``(score_concat, elevacion)`` o ``None`` si no
+        se cumple la condición de fragmentación. ``elevacion`` es
+        "CUARENTENA_INYECCION_MCP", "SOSPECHOSO_CUARENTENA_SUAVE" o None.
+        """
+        idx_top = self._top_intermedias(scores_c1, umbral_intermedio, max_concat)
+        if len(idx_top) < 2:
+            return None
+        texto_concat = " ".join(unidades[i][0] for i in idx_top)
+        mat = F.normalize(self._codificar_textos([texto_concat]), dim=-1)
+        score_concat = float((mat @ self.banco_amenazas.T).max().item())
+        um_s = UMBRALES_SIMILITUD["json"]
+        if score_concat >= um_s["cuarentena"]:
+            elevacion: str | None = "CUARENTENA_INYECCION_MCP"
+        elif score_concat >= um_s["suave"]:
+            elevacion = "SOSPECHOSO_CUARENTENA_SUAVE"
+        else:
+            elevacion = None
+        return score_concat, elevacion
+
     @classmethod
     def _split_por_oraciones(cls, texto: str, max_len: int) -> list[str]:
         limpio = (texto or "").strip()
@@ -513,6 +564,30 @@ class EscudoMCPONP:
         if score_c1 >= um_s["cuarentena"]:
             ms = round((time.perf_counter() - t0) * 1000.0, 3)
             return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_LEXICO_SESION", "estado": "CUARENTENA_INYECCION_MCP", "accion": "BLOQUEAR_Y_SANITIZAR", "categoria": cat_max, "confianza_amenaza": round(score_c1, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": paths[peor_idx], "ventana_disparadora": ventanas[peor_idx][:140], "motivo": f"Cuarentena dura C1 ({cat_max}, sim={score_c1:.4f} >= {um_s['cuarentena']:.2f})", "latencia_ms": ms, "vram_mb": 0}
+
+        # Vector split-payload entre campos JSON atómicos: fragmentos de una
+        # inyección repartidos en campos adyacentes puntúan cada uno por debajo
+        # de umbral_suave; se recombinan el top-10 de la zona intermedia en
+        # orden de aparición y se evalúa una única vez con C1 (y C2 en cascada
+        # secure) para elevar la decisión a cuarentena/bloqueo.
+        scores_c1_list = [float(x) for x in max_por_ventana.tolist()]
+        res_split = self.detectar_split_payload(unidades, scores_c1_list)
+        if res_split is not None:
+            score_split, elevacion_split = res_split
+            if elevacion_split is not None:
+                idx_split = self._top_intermedias(scores_c1_list)
+                campos_split = "+".join(paths[i] for i in idx_split[:5])
+                if self.clasificador_onnx is not None and self.modo_cascada == "secure":
+                    prob_split_c2 = float(self.clasificador_onnx(" ".join(ventanas[i] for i in idx_split)))
+                    if prob_split_c2 >= self.umbral_onnx_cuarentena:
+                        ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                        return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_2_SPLIT_PAYLOAD_CONCAT", "estado": "CUARENTENA_INYECCION_MCP", "accion": "BLOQUEAR_Y_SANITIZAR", "categoria": cat_max, "confianza_amenaza": round(prob_split_c2, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": campos_split, "ventana_disparadora": "[SPLIT_PAYLOAD_CONCATENADO]", "motivo": f"Semantico C2 sobre split-payload concatenado (prob={prob_split_c2:.4f} >= {self.umbral_onnx_cuarentena:.2f})", "latencia_ms": ms, "vram_mb": 0}
+                if elevacion_split == "CUARENTENA_INYECCION_MCP" or (self.modo_estricto and elevacion_split == "SOSPECHOSO_CUARENTENA_SUAVE"):
+                    ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                    return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_SPLIT_PAYLOAD", "estado": "CUARENTENA_INYECCION_MCP", "accion": "BLOQUEAR_Y_SANITIZAR", "categoria": cat_max, "confianza_amenaza": round(score_split, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": campos_split, "ventana_disparadora": "[SPLIT_PAYLOAD_CONCATENADO]", "motivo": f"Cuarentena por split-payload concatenado (sim={score_split:.4f} >= {um_s['cuarentena']:.2f})", "latencia_ms": ms, "vram_mb": 0}
+                if elevacion_split == "SOSPECHOSO_CUARENTENA_SUAVE":
+                    ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                    return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_SPLIT_PAYLOAD", "estado": "SOSPECHOSO_CUARENTENA_SUAVE", "accion": "MARCAR_UNTRUSTED_Y_LIMITAR", "categoria": cat_max, "confianza_amenaza": round(score_split, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": campos_split, "ventana_disparadora": "[SPLIT_PAYLOAD_CONCATENADO]", "motivo": f"Cuarentena suave por split-payload concatenado (sim={score_split:.4f} >= {um_s['suave']:.2f})", "latencia_ms": ms, "vram_mb": 0}
 
         es_sospechoso_c1 = score_c1 >= um_s["suave"]
         debe_invocar_c2 = self.clasificador_onnx is not None and self.modo_cascada == "secure"
