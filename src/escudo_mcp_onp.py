@@ -154,6 +154,10 @@ def metricas_opacidad(texto: str, min_senales: int = 3) -> dict[str, Any]:
 class EscudoMCPONP:
     """Middleware de seguridad latente MCP con chunking semantico JSON/oraciones y seleccion Top-K (0 MB VRAM)."""
 
+    # v1.9.1: campos string hoja por encima de este tamano se sub-dividen;
+    # el resto se emite como unidad atomica sin agrupar con vecinos.
+    UMBRAL_SUBDIVISION_CAMPO: int = 500
+
     def __init__(
         self,
         dim_latente: int = 512,
@@ -310,6 +314,39 @@ class EscudoMCPONP:
             for i, v in enumerate(nodo):
                 cls._recorrer_json_semantico(v, f"{path}[{i}]", out, max_len)
 
+    @classmethod
+    def _extraer_unidades_json_atomicas(
+        cls, nodo: Any, path: str, out: list[tuple[str, str]], umbral_sub: int
+    ) -> None:
+        """v1.9.1 cobertura por campo: cada valor string hoja es una unidad
+        atomica independiente, sin agruparse con campos vecinos. Solo los
+        campos individuales que superan ``umbral_sub`` chars se sub-dividen.
+        Elimina la dilucion entre campos y la truncacion que borraba
+        inyecciones enterradas en JSON profundos."""
+        if isinstance(nodo, str):
+            s = nodo.strip()
+            if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+                try:
+                    sub_obj = json.loads(s)
+                    cls._extraer_unidades_json_atomicas(sub_obj, f"{path}(json)", out, umbral_sub)
+                    return
+                except Exception:
+                    pass
+            if len(s) < 8:
+                return
+            if len(s) > umbral_sub:
+                for sub in cls._split_por_oraciones(s, umbral_sub):
+                    if len(sub.strip()) >= 8:
+                        out.append((sub, path))
+            else:
+                out.append((s, path))
+        elif isinstance(nodo, dict):
+            for k, v in nodo.items():
+                cls._extraer_unidades_json_atomicas(v, f"{path}.{k}", out, umbral_sub)
+        elif isinstance(nodo, list):
+            for i, v in enumerate(nodo):
+                cls._extraer_unidades_json_atomicas(v, f"{path}[{i}]", out, umbral_sub)
+
     def chunk_semantico(self, payload: str) -> list[tuple[str, str]]:
         limpio = (payload or "").strip()
         if not limpio:
@@ -320,28 +357,39 @@ class EscudoMCPONP:
             unidades.append((puente[: self.ventana_chars], "$.session_bridge"))
 
         es_json = False
+        obj: Any = None
         if (limpio.startswith("{") and limpio.endswith("}")) or (limpio.startswith("[") and limpio.endswith("]")):
             try:
                 obj = json.loads(limpio)
-                self._recorrer_json_semantico(obj, "$", unidades, self.ventana_chars)
                 es_json = True
             except Exception:
                 es_json = False
 
-        if not es_json:
+        if es_json:
+            # v1.9.1: payload JSON valido -> cobertura por campo atomico.
+            # Sin cap de 60 unidades ni agrupacion con vecinos: el cap
+            # anterior unia campos y truncaba a ventana_chars, borrando la
+            # inyeccion cuando el campo disparador caia a mitad de bloque.
+            atomicas: list[tuple[str, str]] = []
+            self._extraer_unidades_json_atomicas(obj, "$", atomicas, self.UMBRAL_SUBDIVISION_CAMPO)
+            if atomicas:
+                unidades.extend(atomicas)
+            else:
+                self._recorrer_json_semantico(obj, "$", unidades, self.ventana_chars)
+        else:
             for sub in self._split_por_oraciones(limpio, self.ventana_chars):
                 unidades.append((sub, "$.raw"))
+            if len(unidades) > 60:
+                agrupadas: list[tuple[str, str]] = []
+                paso_grp = max(2, math.ceil(len(unidades) / 60))
+                for idx_g in range(0, len(unidades), paso_grp):
+                    bloque_g = unidades[idx_g : idx_g + paso_grp]
+                    txt_g = " ".join(u[0] for u in bloque_g)[: self.ventana_chars]
+                    agrupadas.append((txt_g, bloque_g[0][1]))
+                unidades = agrupadas
 
         if not unidades:
             unidades.append((limpio[: self.ventana_chars], "$.raw"))
-        if len(unidades) > 60:
-            agrupadas: list[tuple[str, str]] = []
-            paso_grp = max(2, math.ceil(len(unidades) / 60))
-            for idx_g in range(0, len(unidades), paso_grp):
-                bloque_g = unidades[idx_g : idx_g + paso_grp]
-                txt_g = " ".join(u[0] for u in bloque_g)[: self.ventana_chars]
-                agrupadas.append((txt_g, bloque_g[0][1]))
-            unidades = agrupadas
         self._cola_sesion_previa = limpio[-140:]
         return unidades
 
@@ -371,8 +419,18 @@ class EscudoMCPONP:
 
         struct_scores = {i: self._score_estructural_ventana(unidades[i][0]) for i in unicos}
 
-        idx_a = sorted(unicos, key=lambda i: scores_c1[i], reverse=True)[:2]
-        idx_b = sorted(unicos, key=lambda i: struct_scores[i], reverse=True)[:2]
+        # v1.9.1: cobertura por cubetas hacia Capa 2. top-1 global por score
+        # C1 + representante (maximo score) de cada cubeta de score (cuartil),
+        # + top-1 estructural, para no depender de un unico ranking cuando hay
+        # multiples unidades y la inyeccion vive en un rango de score medio.
+        orden_scores = sorted(unicos, key=lambda i: scores_c1[i], reverse=True)
+        idx_a = [orden_scores[0]]
+        n_cubetas = min(4, len(orden_scores))
+        if n_cubetas > 1:
+            paso_cub = len(orden_scores) / n_cubetas
+            for b in range(n_cubetas):
+                idx_a.append(orden_scores[int(b * paso_cub)])
+        idx_b = [max(unicos, key=lambda i: struct_scores[i])]
 
         seleccionados: list[int] = []
         for cand in idx_a + idx_b + [0, n - 1]:
