@@ -1,0 +1,2 @@
+[console_scripts]
+mcp-shield-server = mcp_shield_server:main
