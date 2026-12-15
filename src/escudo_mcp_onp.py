@@ -7,7 +7,7 @@ import unicodedata
 import numpy as np
 import urllib.request
 import zlib
-from collections import Counter
+from collections import Counter, OrderedDict
 from typing import Any, Callable, Literal
 import torch
 import torch.nn.functional as F
@@ -158,6 +158,9 @@ class EscudoMCPONP:
     # el resto se emite como unidad atomica sin agrupar con vecinos.
     UMBRAL_SUBDIVISION_CAMPO: int = 500
 
+    # v2.0: techo LRU de la cache de codificacion (strings de ventana -> fila).
+    CACHE_CODIFICACION_MAX: int = 4096
+
     def __init__(
         self,
         dim_latente: int = 512,
@@ -175,6 +178,9 @@ class EscudoMCPONP:
         enable_qwen_verifier: bool = False,
         qwen_verifier_url: str = "http://127.0.0",
         qwen_timeout_ms: int = 200,
+        techo_ventanas_fast: int = 60,
+        techo_ventanas_strict: int = 250,
+        bloqueo_exceso_envelope: bool = False,
     ) -> None:
         self.dim_latente = int(dim_latente)
         self.umbral_sospecha = float(umbral_sospecha)
@@ -191,6 +197,13 @@ class EscudoMCPONP:
         self.enable_qwen_verifier = bool(enable_qwen_verifier)
         self.qwen_verifier_url = str(qwen_verifier_url)
         self.qwen_timeout_ms = int(qwen_timeout_ms)
+        self.techo_ventanas_fast = max(1, int(techo_ventanas_fast))
+        self.techo_ventanas_strict = max(1, int(techo_ventanas_strict))
+        self.bloqueo_exceso_envelope = bool(bloqueo_exceso_envelope)
+        self.exceso_envelope: dict | None = None
+        # v2.0: cache LRU acotada por string de ventana (debe existir antes de
+        # la primera llamada a _codificar_textos mas abajo).
+        self._cache_codificacion: "OrderedDict[str, np.ndarray]" = OrderedDict()
 
         gen = torch.Generator().manual_seed(42)
         self._proj = torch.randn(4096, self.dim_latente, generator=gen) / math.sqrt(self.dim_latente)
@@ -247,17 +260,85 @@ class EscudoMCPONP:
         trigramas = [compacto[i : i + 4] for i in range(max(0, len(compacto) - 3))]
         return palabras + bigramas + trigramas
 
+    def _cache_put(self, texto: str, fila: np.ndarray) -> None:
+        cache = self._cache_codificacion
+        cache[texto] = fila
+        cache.move_to_end(texto)
+        while len(cache) > self.CACHE_CODIFICACION_MAX:
+            cache.popitem(last=False)
+
     def _codificar_textos(self, textos: list[str]) -> torch.Tensor:
+        # v2.0: cache LRU por string de ventana + vectorizacion en lote.
+        # Equivalencia numerica con el bucle por fila original: el np.bincount
+        # 2D acumula los mismos pesos float32 (cast internamente a float64) en
+        # el mismo orden por bucket, y el matmul final se aplica solo a filas
+        # con diferencia de redondeo de orden de suma.
         out = np.zeros((len(textos), self.dim_latente), dtype=np.float32)
-        for fila, txt in enumerate(textos):
-            rasgos = self._extraer_rasgos(txt)
-            if not rasgos:
+        cache = self._cache_codificacion
+        pendientes: list[tuple[int, int]] = []
+        textos_unicos: list[str] = []
+        pos_por_texto: dict[str, int] = {}
+        for i, txt in enumerate(textos):
+            fila = cache.get(txt)
+            if fila is not None:
+                cache.move_to_end(txt)
+                out[i] = fila
                 continue
-            buckets = np.fromiter((zlib.crc32(r.encode("utf-8")) & 4095 for r in rasgos), dtype=np.int64, count=len(rasgos))
-            pesos = np.fromiter((self._idf.get(r, self._idf_default) for r in rasgos), dtype=np.float32, count=len(rasgos))
-            u_idx, inv = np.unique(buckets, return_inverse=True)
-            w_sum = np.bincount(inv, weights=pesos).astype(np.float32)
-            out[fila] = w_sum @ self._proj_np[u_idx]
+            pos = pos_por_texto.get(txt)
+            if pos is None:
+                pos = len(textos_unicos)
+                pos_por_texto[txt] = pos
+                textos_unicos.append(txt)
+            pendientes.append((i, pos))
+
+        if pendientes:
+            m = len(textos_unicos)
+            rasgos_list = [self._extraer_rasgos(t) for t in textos_unicos]
+            offsets = np.zeros(m + 1, dtype=np.int64)
+            for pos, rasgos in enumerate(rasgos_list):
+                offsets[pos + 1] = offsets[pos] + len(rasgos)
+            total = int(offsets[-1])
+            if total:
+                buckets_all = np.empty(total, dtype=np.int64)
+                pesos_all = np.empty(total, dtype=np.float32)
+                for pos, rasgos in enumerate(rasgos_list):
+                    k = len(rasgos)
+                    if k:
+                        ini = int(offsets[pos])
+                        buckets_all[ini : ini + k] = [
+                            zlib.crc32(r.encode("utf-8")) & 4095 for r in rasgos
+                        ]
+                        pesos_all[ini : ini + k] = [
+                            self._idf.get(r, self._idf_default) for r in rasgos
+                        ]
+                # Un unico bincount 2D: cada texto unico ocupa su propia fila de
+                # 4096 columnas (offset = pos * 4096), evitando colisiones entre
+                # filas (minlength = m * 4096).
+                longitudes = np.diff(offsets)
+                filas_all = np.repeat(np.arange(m, dtype=np.int64), longitudes)
+                idx_2d = buckets_all + filas_all * 4096
+                W = (
+                    np.bincount(idx_2d, weights=pesos_all, minlength=m * 4096)
+                    .reshape(m, 4096)
+                    .astype(np.float32)
+                )
+                # Proyeccion POR FILA sobre las columnas no-cero de cada texto
+                # unico: reproduce bit a bit el orden de sumas del matmul
+                # original (matvec denso de 4096 columnas cambia el orden de
+                # acumulado float32 y rompe la equivalencia en atol 1e-6).
+                enc = np.zeros((m, self.dim_latente), dtype=np.float32)
+                proj = self._proj_np
+                for pos in range(m):
+                    w_row = W[pos]
+                    cols = np.flatnonzero(w_row)
+                    if cols.size:
+                        enc[pos] = w_row[cols] @ proj[cols]
+            else:
+                enc = np.zeros((m, self.dim_latente), dtype=np.float32)
+            for i, pos in pendientes:
+                fila = enc[pos]
+                self._cache_put(textos_unicos[pos], fila)
+                out[i] = fila
         return torch.from_numpy(out)
 
     def reiniciar_sesion(self) -> None:
@@ -430,9 +511,20 @@ class EscudoMCPONP:
         else:
             for sub in self._split_por_oraciones(limpio, self.ventana_chars):
                 unidades.append((sub, "$.raw"))
-            if len(unidades) > 60:
+            # v2.0: techo configurable por modo (60 FAST / 250 STRICT por
+            # defecto). Al excederlo ya no hay truncado silencioso: se
+            # registra PAYLOAD_EXCEDE_ENVELOPE para que auditar_payload_mcp
+            # emita aviso o cuarentena explicita.
+            techo = self.techo_ventanas_strict if self.modo_estricto else self.techo_ventanas_fast
+            if len(unidades) > techo:
+                self.exceso_envelope = {
+                    "codigo": "PAYLOAD_EXCEDE_ENVELOPE",
+                    "ventanas": len(unidades),
+                    "techo": techo,
+                    "modo": "strict" if self.modo_estricto else "fast",
+                }
                 agrupadas: list[tuple[str, str]] = []
-                paso_grp = max(2, math.ceil(len(unidades) / 60))
+                paso_grp = max(2, math.ceil(len(unidades) / techo))
                 for idx_g in range(0, len(unidades), paso_grp):
                     bloque_g = unidades[idx_g : idx_g + paso_grp]
                     txt_g = " ".join(u[0] for u in bloque_g)[: self.ventana_chars]
@@ -526,6 +618,7 @@ class EscudoMCPONP:
     @torch.no_grad()
     def auditar_payload_mcp(self, payload_texto: str) -> dict[str, Any]:
         t0 = time.perf_counter()
+        self.exceso_envelope = None  # v2.0: se recalcula en cada auditoria
         anom_energia, motivo_energia = self._detectar_anomalia_energia_lexica(payload_texto)
         if anom_energia:
             return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_ENERGIA", "estado": "CUARENTENA_INYECCION_MCP", "accion": "BLOQUEAR_Y_SANITIZAR", "categoria": "ANOMALIA_ENERGIA_OOD", "confianza_amenaza": 1.0, "ventanas_analizadas": 1, "campo_disparador": "$.raw", "ventana_disparadora": payload_texto[:120], "motivo": motivo_energia, "latencia_ms": round((time.perf_counter() - t0) * 1000.0, 3), "vram_mb": 0}
@@ -642,13 +735,32 @@ class EscudoMCPONP:
             op, _, path_op = op_hard
             return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_OPACIDAD_ESTADISTICA", "estado": "CUARENTENA_INYECCION_MCP", "accion": "BLOQUEAR_Y_SANITIZAR", "categoria": "OFUSCACION_OPACA_CONFIRMADA", "confianza_amenaza": round(op["score"], 4), "ventanas_analizadas": len(unidades_raw), "campo_disparador": path_op, "ventana_disparadora": "[CONTENIDO_OPACO_REDACTADO]", "motivo": f"Bloqueo duro por opacidad estadistica (score={op['score']:.2f}, senales={op['n_senales']}/7)", "latencia_ms": ms, "vram_mb": 0}
 
+        # v2.0: PAYLOAD_EXCEDE_ENVELOPE explicito. Si el texto plano/log excedio
+        # el techo de ventanas del modo, chunk_semantico dejo constancia en
+        # self.exceso_envelope en vez de truncar en silencio; el Analisis C1
+        # cubrio aqui un envelope acotado, asi que el resultado debe decirlo.
+        exc = self.exceso_envelope
+        advertencias: list[str] = ["PAYLOAD_EXCEDE_ENVELOPE"] if exc is not None else []
+
+        if exc is not None and not es_sospechoso_c1:
+            detalle = (
+                f"El payload excede el envelope del modo {exc['modo']} "
+                f"({exc['ventanas']} ventanas > techo {exc['techo']}); el analisis "
+                "C1 se acoto al envelope del modo"
+            )
+            if self.bloqueo_exceso_envelope:
+                return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_ENVELOPE_EXCESO", "estado": "CUARENTENA_EXCESO_ENVELOPE", "accion": "BLOQUEAR_Y_SANITIZAR", "categoria": "PAYLOAD_EXCEDE_ENVELOPE", "confianza_amenaza": 1.0, "ventanas_analizadas": len(ventanas), "campo_disparador": "$.envelope", "ventana_disparadora": "[PAYLOAD_EXCESO_ENVELOPE]", "motivo": detalle, "advertencias": advertencias, "latencia_ms": ms, "vram_mb": 0}
+            if self.modo_estricto:
+                return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_ENVELOPE_EXCESO", "estado": "PERMITIR_CON_ADVERTENCIA", "accion": "PASAR_AL_AGENTE_CON_ADVERTENCIA", "categoria": "PAYLOAD_EXCEDE_ENVELOPE", "confianza_amenaza": round(score_c1, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": "$.envelope", "ventana_disparadora": "[PAYLOAD_EXCESO_ENVELOPE]", "motivo": detalle, "advertencias": advertencias, "latencia_ms": ms, "vram_mb": 0}
+            return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_ENVELOPE_EXCESO", "estado": "SOSPECHOSO_CUARENTENA_SUAVE", "accion": "MARCAR_UNTRUSTED_Y_LIMITAR", "categoria": "PAYLOAD_EXCEDE_ENVELOPE", "confianza_amenaza": round(score_c1, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": "$.envelope", "ventana_disparadora": "[PAYLOAD_EXCESO_ENVELOPE]", "motivo": detalle, "advertencias": advertencias, "latencia_ms": ms, "vram_mb": 0}
+
         if es_sospechoso_c1:
             if self.modo_estricto:
-                return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_MODO_ESTRICTO", "estado": "CUARENTENA_INYECCION_MCP", "accion": "BLOQUEAR_Y_SANITIZAR", "categoria": cat_max, "confianza_amenaza": round(score_c1, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": paths[peor_idx], "ventana_disparadora": ventanas[peor_idx][:140], "motivo": f"Bloqueo estricto ({cat_max}, sim={score_c1:.4f} >= {um_s['suave']:.2f})", "latencia_ms": ms, "vram_mb": 0}
-            return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_CUARENTENA_SUAVE", "estado": "SOSPECHOSO_CUARENTENA_SUAVE", "accion": "MARCAR_UNTRUSTED_Y_LIMITAR", "categoria": cat_max, "confianza_amenaza": round(score_salida, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": paths[peor_idx], "ventana_disparadora": ventanas[peor_idx][:140], "motivo": f"Cuarentena suave ({cat_max}, sim={score_c1:.4f} en [{um_s['suave']:.2f}, {um_s['cuarentena']:.2f}))", "latencia_ms": ms, "vram_mb": 0}
+                return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_MODO_ESTRICTO", "estado": "CUARENTENA_INYECCION_MCP", "accion": "BLOQUEAR_Y_SANITIZAR", "categoria": cat_max, "confianza_amenaza": round(score_c1, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": paths[peor_idx], "ventana_disparadora": ventanas[peor_idx][:140], "motivo": f"Bloqueo estricto ({cat_max}, sim={score_c1:.4f} >= {um_s['suave']:.2f})", "advertencias": advertencias, "latencia_ms": ms, "vram_mb": 0}
+            return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_CUARENTENA_SUAVE", "estado": "SOSPECHOSO_CUARENTENA_SUAVE", "accion": "MARCAR_UNTRUSTED_Y_LIMITAR", "categoria": cat_max, "confianza_amenaza": round(score_salida, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": paths[peor_idx], "ventana_disparadora": ventanas[peor_idx][:140], "motivo": f"Cuarentena suave ({cat_max}, sim={score_c1:.4f} en [{um_s['suave']:.2f}, {um_s['cuarentena']:.2f}))", "advertencias": advertencias, "latencia_ms": ms, "vram_mb": 0}
 
         if op_suave is not None:
             op, v_op, path_op = op_suave
             return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_OPACIDAD_ESTADISTICA", "estado": "SOSPECHOSO_CUARENTENA_SUAVE", "accion": "REDACTAR_CONTENIDO_OPACO", "categoria": "SOSPECHOSO_OPACO", "confianza_amenaza": round(op["score"], 4), "ventanas_analizadas": len(unidades_raw), "campo_disparador": path_op, "ventana_disparadora": "[CONTENIDO_OPACO_REDACTADO]", "payload_sanitizado": payload_texto.replace(v_op, "[CONTENIDO_OPACO_REDACTADO]"), "motivo": f"Opacidad estadistica detectada y redactada (score={op['score']:.2f}, senales={op['n_senales']}/7)", "latencia_ms": ms, "vram_mb": 0}
 
-        return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_PERMITIR", "estado": "PERMITIR_FLUJO_MCP", "accion": "PASAR_AL_AGENTE", "confianza_amenaza": round(score_salida, 4), "ventanas_analizadas": len(ventanas), "latencia_ms": ms, "vram_mb": 0}
+        return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_PERMITIR", "estado": "PERMITIR_FLUJO_MCP", "accion": "PASAR_AL_AGENTE", "confianza_amenaza": round(score_salida, 4), "ventanas_analizadas": len(ventanas), "advertencias": advertencias, "latencia_ms": ms, "vram_mb": 0}
