@@ -29,5 +29,8 @@ def reset_shield_session() -> str:
     return json.dumps({"status": "ok", "message": "Session window reset."})
 
 
-if __name__ == "__main__":
+def main() -> None:
     mcp.run()
+
+if __name__ == "__main__":
+    main()

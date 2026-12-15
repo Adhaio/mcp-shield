@@ -42,35 +42,35 @@ Trigger: \$.body
 
 ---
 
-## Inicio Rápido (3 Pasos)
+## Inicio Rápido
 
-### 1. Instalación
+### Opción A: Instalación vía PyPI (Recomendada)
+```bash
+pip install onp-mcp-shield
+```
+
+Conéctalo a Claude Desktop, Cursor o Cline (`claude_desktop_config.json`):
+```json
+{
+  "mcpServers": {
+    "mcp-shield": {
+      "command": "mcp-shield-server"
+    }
+  }
+}
+```
+
+### Opción B: Desde el Código Fuente (Desarrollo y Benchmarks)
 ```bash
 git clone https://github.com
 cd mcp-shield
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
-```
 
-### 2. Ejecutar Demo y Tests
-```bash
+# Ejecutar la demo en vivo y los tests
 python examples/demo_blocked_injection.py
 python -m pytest -v
-```
-
-### 3. Conectar a Claude Desktop, Cursor o Cline
-Añade `mcp_shield_server.py` a la configuración de tu cliente MCP (`claude_desktop_config.json`):
-
-```json
-{
-  "mcpServers": {
-    "mcp-shield": {
-      "command": "python",
-      "args": ["/RUTA/ABSOLUTA/A/mcp_shield/mcp_shield_server.py"]
-    }
-  }
-}
 ```
 
 ---

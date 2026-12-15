@@ -52,15 +52,35 @@ Trigger: \$.body
 
 ---
 
-## Quick Start (3 Steps)
+## Quick Start
 
-### 1. Install
+### Option A: Install via PyPI (Recommended)
 ```bash
-git clone https://github.com/Adhaio/mcp-shield
+pip install onp-mcp-shield
+```
+
+Connect to Claude Desktop, Cursor, or Cline (`claude_desktop_config.json`):
+```json
+{
+  "mcpServers": {
+    "mcp-shield": {
+      "command": "mcp-shield-server"
+    }
+  }
+}
+```
+
+### Option B: From Source (Development & Benchmarks)
+```bash
+git clone https://github.com
 cd mcp-shield
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
+
+# Run the live demo & test suite
+python examples/demo_blocked_injection.py
+python -m pytest -v
 ```
 
 ### 2. Run the Demo & Tests
