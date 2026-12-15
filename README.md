@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="Adhaio Architecture Logo" width="120" />
+</p>
+
 # MCP Shield
 
 🌐 **[Leer en Español](README.es.md)**
