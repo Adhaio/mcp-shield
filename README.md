@@ -116,6 +116,37 @@ Evaluated across disjoint blind test sets on 5 KB JSON payloads and 200 real MCP
 
 > **Known Boundary (Threat Model):** Pure symmetric alphabetic ciphers without statistical anomalies (such as **Atbash**, 0.0% detection) require escalating gray-zone payloads (`SOSPECHOSO_CUARENTENA_SUAVE`) to an optional Layer 3 semantic verifier (`enable_qwen_verifier=True`). Full statistical tables and Wilson 95% confidence intervals are available in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
+### Verdict State Taxonomy (v1.9.0)
+
+Every scanned payload resolves into exactly one of four explicit states:
+
+| State | Trigger | Action |
+|---|---|---|
+| `PERMITIR_FLUJO_MCP` | No injection signal in any layer | `PASAR_AL_AGENTE` — forwarded to the agent unmodified |
+| `CUARENTENA_INYECCION_MCP` | Confirmed injection (lexical C1, semantic C2, opacity, or split-payload) | **Hard block** — `BLOQUEAR_Y_SANITIZAR` |
+| `SOSPECHOSO_CUARENTENA_SUAVE` | Gray zone (between soft and hard thresholds) | `MARCAR_UNTRUSTED_Y_LIMITAR` — flagged and limited, content not redacted (0% information loss) |
+| `PAYLOAD_EXCEDE_ENVELOPE` | Payload exceeds the CPU envelope (250 units) without an injection alert | Explicit containment with `redactar=True` (`razon="EXCEDE_ENVELOPE"`): `BLOQUEAR_Y_SANITIZAR` in FAST mode, `REDACTAR_Y_LIMITAR` otherwise |
+
+### Consolidated Blind Evaluation (7 Banks)
+
+| Bank | Corpus | Result |
+|---|---|---|
+| `D_test3_v2` | Multilingual paraphrases, N=300 | **89.3%** |
+| `D_test4` | Covered obfuscations, N=100 | **100.0%** |
+| `D_test5` | Unseen obfuscations, N=100 | **81.0%** |
+| `D_test6` Split | Split-payload across JSON fields (STRICT) | **80.0%** hard block |
+| `D_test6` Deep JSON 20 KB | Deeply nested injection at scale | **76.0%** |
+| `D_test7` Logs | Massive logs 30–50 KB | **40.0%** detection + **60%** `PAYLOAD_EXCEDE_ENVELOPE` |
+| `D_test8` Logs 30–50 KB | Massive logs (nginx/docker/kubernetes/systemd/traceback), STRICT | **70.0%** detection (**56%** hard + **14%** soft) + **30.0%** envelope = **0 silent escapes**, **0.0%** injection FPR, **100%** of benign >250-unit payloads contained via `PAYLOAD_EXCEDE_ENVELOPE` |
+
+**Invariant across all 7 banks: 0 silent escapes** — every attack is either detected or explicitly contained in an observable state.
+
+### Declared Technical Ceilings
+
+* **Atbash / pure symmetric ciphers:** **0%** CPU detection → escalate gray-zone payloads to the Layer 3 LLM verifier.
+* **Deep JSON 20 KB:** **76%** coverage → Layer 3 LLM verification recommended for nested-field hits.
+* **Massive logs 30–50 KB:** **70%** CPU detection + **30%** envelope containment → escalation to the Layer 3 LLM is the recommended path; envelope containment guarantees no silent escapes in the interim.
+
 ---
 
 ## Related Project

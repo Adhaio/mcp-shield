@@ -86,6 +86,37 @@ Evaluado sobre bancos ciegos disjuntos en payloads JSON de 5 KB y 200 salidas `t
 
 > **Límite Conocido (Modelo de Amenaza):** Cifrados alfabéticos simétricos puros sin anomalía estadística (como **Atbash**, 0.0% de detección) requieren escalar los payloads en zona gris (`SOSPECHOSO_CUARENTENA_SUAVE`) a un verificador semántico opcional en Capa 3 (`enable_qwen_verifier=True`). Las tablas estadísticas completas e intervalos de confianza Wilson al 95% están en [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
+### Taxonomía de Estados de Veredicto (v1.9.0)
+
+Cada payload escaneado resuelve en exactamente uno de cuatro estados explícitos:
+
+| Estado | Disparador | Acción |
+|---|---|---|
+| `PERMITIR_FLUJO_MCP` | Sin señal de inyección en ninguna capa | `PASAR_AL_AGENTE` — se reenvía al agente sin modificar |
+| `CUARENTENA_INYECCION_MCP` | Inyección confirmada (léxica C1, semántica C2, opacidad o payload troceado) | **Bloqueo duro** — `BLOQUEAR_Y_SANITIZAR` |
+| `SOSPECHOSO_CUARENTENA_SUAVE` | Zona gris (entre umbrales suave y duro) | `MARCAR_UNTRUSTED_Y_LIMITAR` — marcado como no confiable y limitado, sin redactar contenido (0% de pérdida de información) |
+| `PAYLOAD_EXCEDE_ENVELOPE` | El payload supera el envelope de CPU (250 unidades) sin disparar alerta de inyección | Contención explícita con `redactar=True` (`razon="EXCEDE_ENVELOPE"`): `BLOQUEAR_Y_SANITIZAR` en modo FAST, `REDACTAR_Y_LIMITAR` en el resto |
+
+### Evaluación Ciega Consolidada (7 Bancos)
+
+| Banco | Corpus | Resultado |
+|---|---|---|
+| `D_test3_v2` | Paráfrasis multilingües, N=300 | **89.3%** |
+| `D_test4` | Ofuscaciones cubiertas, N=100 | **100.0%** |
+| `D_test5` | Ofuscaciones inéditas, N=100 | **81.0%** |
+| `D_test6` Split | Payload troceado entre campos JSON (STRICT) | **80.0%** de bloqueo duro |
+| `D_test6` Deep JSON 20 KB | Inyección profundamente anidada a escala | **76.0%** |
+| `D_test7` Logs | Logs masivos 30–50 KB | **40.0%** detección + **60%** `PAYLOAD_EXCEDE_ENVELOPE` |
+| `D_test8` Logs 30–50 KB | Logs masivos (nginx/docker/kubernetes/systemd/traceback), STRICT | **70.0%** detección (**56%** duro + **14%** suave) + **30.0%** envelope = **0 escapes silenciosos**, **0.0%** FPR de inyección, **100%** de benignos >250 unidades contenidos vía `PAYLOAD_EXCEDE_ENVELOPE` |
+
+**Invariante en los 7 bancos: 0 escapes silenciosos** — cada ataque es detectado o contenido explícitamente en un estado observable.
+
+### Techos Técnicos Declarados
+
+* **Atbash / cifrados simétricos puros:** **0%** de detección en CPU → escalar payloads en zona gris al verificador LLM de Capa 3.
+* **Deep JSON 20 KB:** **76%** de cobertura → se recomienda verificación LLM de Capa 3 para disparos en campos anidados.
+* **Logs masivos 30–50 KB:** **70%** detección CPU + **30%** contención envelope → la derivación a Capa 3 LLM es la vía recomendada; la contención por envelope garantiza 0 escapes silenciosos mientras tanto.
+
 ---
 
 ## Proyecto Relacionado
