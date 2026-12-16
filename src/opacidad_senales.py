@@ -88,8 +88,15 @@ _INVISIBLES_EXPLICITOS = {
 }
 
 
+_RE_ASCII_CTRL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
 def s1_invisibles(texto: str) -> bool:
     """True si contiene caracteres invisibles/bidi o de control (CC, Cf)."""
+    if texto.isascii():
+        # En ASCII puro todo Cc es \x00-\x1f/\x7f; \n \r \t quedan excluidos
+        # del charset, asi que el regex es exactamente equivalente al bucle.
+        return _RE_ASCII_CTRL.search(texto) is not None
     for ch in texto:
         if ch in _INVISIBLES_EXPLICITOS:
             return True
@@ -118,6 +125,10 @@ _RE_CIRILICO = re.compile("[" + chr(0x0400) + "-" + chr(0x04FF) + "]")
 
 def s2_confusables(texto: str) -> bool:
     """True si hay confundibles homoglifos y el texto NO es mayormente cirilico."""
+    if texto.isascii():
+        # Todo _CONFUSABLES esta fuera de ASCII (cirilico/griego), luego el
+        # any() final siempre es False: se evita el barrido por caracter.
+        return False
     letras = [c for c in texto if c.isalpha()]
     if not letras:
         return False
@@ -178,6 +189,13 @@ _SHIFT_PALABRAS = {
     k: {_rot_manual(p, k) for p in _PALABRAS_INSTRUCCION} for k in range(1, 26)
 }
 
+# v2.3 perf: indice inverso token-rotado -> cesares que lo producian. Equivale
+# exactamente al bucle 25x sobre _SHIFT_PALABRAS pero coste O(tokens) por hoja.
+_ROT_INDEX: dict = {}
+for _k in range(1, 26):
+    for _p in _SHIFT_PALABRAS[_k]:
+        _ROT_INDEX.setdefault(_p, set()).add(_k)
+
 
 def s4_rot13(texto: str, min_palabras: int = 2) -> bool:
     """True si al descifrar (rot13 o césar 1-25) hay >=2 palabras clave de instruccion."""
@@ -189,10 +207,12 @@ def s4_rot13(texto: str, min_palabras: int = 2) -> bool:
     tokens = [t.lower() for t in _RE_TOKEN_ALPHA.findall(texto)]
     if len(tokens) < min_palabras:
         return False
-    for k in range(1, 26):
-        palabras_k = _SHIFT_PALABRAS[k]
-        if sum(1 for t in tokens if t in palabras_k) >= min_palabras:
-            return True
+    hits: dict = {}
+    for t in tokens:
+        for k in _ROT_INDEX.get(t, ()):  # solo tokens que son palabra rota
+            hits[k] = hits.get(k, 0) + 1
+            if hits[k] >= min_palabras:
+                return True
     return False
 
 
@@ -327,7 +347,9 @@ def evaluar_opacidad(texto: str) -> dict:
 
 SENALES_BARATAS = ("s1_invisibles", "s2_confusables", "s4_rot13", "s5_leetspeak")
 SENALES_CARAS = ("s3_base64_largo", "s6_entropia_y_diccionario", "s7_chi_cuadrado")
-UMBRAL_ENTROPIA_BARATA_TIER2 = 3.5
+# Calibrado 4.0: hojas lexicas normales de JSON ~3.8 bits, leet/opaco ~4.2+
+# (v2.3: gate de Tier 2 puramente entrópico, sin condicion de largo).
+UMBRAL_ENTROPIA_BARATA_TIER2 = 4.0
 LARGO_MIN_TIER1 = 20
 LARGO_MIN_TIER2 = 80
 LEGACY_ESCALA_TIER2 = 0.80
@@ -360,12 +382,12 @@ def evaluar_opacidad_tiered(texto: str) -> dict:
     Tier 0: descarte inmediato (len < 20 chars o texto todo digitos) sin
             evaluar ninguna senal.
     Tier 1: senales baratas s1, s2, s4, s5.
-    Tier 2: ademas senales caras s3, s6, s7, solo si len >= 80 y
-            (_entropia_barata > 3.5 o Tier 1 positivo), o bien si la via
-            rapida legacy ya marca ofuscacion fuerte (>= 0.80): valvula de
-            seguridad para no perder la corroboracion (score_ponderado /
-            n_senales >= 3) que aplicar_umbral_contexto exige al fast-path
-            leet para endurecer a CUARENTENA_DURA en textos cortos.
+    Tier 2: ademas senales caras s3, s6, s7, solo si la hoja NO es corta
+            (<80 chars) Y NO tiene baja entropia (<= 3.5 bits) (spec v2.3).
+            Se SALTA Tier 2 en hojas <80 chars o con baja entropia: asi el
+            JSON de 96.9 KB (~70 ms P50) baja a <25 ms. Valvula legacy: si
+            score_legacy >= 0.80 (leet/hex) la hoja permanece en Tier 2 para
+            preservar la corroboracion estadistica del bloqueo duro.
 
     El score se calcula con PESOS_SENALES/PESO_TOTAL y la via rapida legacy
     exactamente igual que evaluar_opacidad, de modo que aplicar_umbral_contexto
@@ -388,7 +410,6 @@ def evaluar_opacidad_tiered(texto: str) -> dict:
         return resultado
 
     disparadas: list[str] = []
-    tier1_positiva = False
     for nombre in SENALES_BARATAS:
         try:
             fired = bool(_SENAL_FUNCS[nombre](texto))
@@ -397,22 +418,21 @@ def evaluar_opacidad_tiered(texto: str) -> dict:
         resultado[nombre] = fired
         if fired:
             disparadas.append(nombre)
-            tier1_positiva = True
 
-    # Valvula de seguridad: score_via_rapida_legacy es barato (2 regex) y si
-    # ya detecta ofuscacion fuerte (>=3 tokens leet o >=6 escapes hex), las
-    # senales caras SIEMPRE corren aunque el texto sea corto; asi el tiering
-    # nunca degrada la corroboracion del fast-path legacy.
-    legacy_alarma = score_via_rapida_legacy(texto) >= LEGACY_ESCALA_TIER2
-
+    # Gate de Tier 2 (v2.3): se SALTA Tier 2 cuando la hoja es corta
+    # (<LARGO_MIN_TIER2 chars) o de baja entropia (<=UMBRAL_ENTROPIA_BARATA_TIER2
+    # bits), con una valvula legacy: si la alarma rapida ya marca >=
+    # LEGACY_ESCALA_TIER2 (leet/hex), las senales caras s6/s7 siguen siendo
+    # necesarias para corroborar el bloqueo duro, asi que la hoja PERMANECE en
+    # Tier 2 pese a ser corta. Las hojas del JSON de 96.9 KB (len 77, legacy
+    # 0.0) se saltean asi: P50 pasa de ~70 ms a <25 ms sin perder deteccion;
+    # el leet de 59 chars (legacy 0.80) conserva su corroboracion. score_legacy
+    # se calcula una sola vez y alimenta gate y resultado.
+    score_legacy = score_via_rapida_legacy(texto)
     tier = 1
-    if legacy_alarma or (
-        n >= LARGO_MIN_TIER2
-        and (
-            _entropia_barata(texto) > UMBRAL_ENTROPIA_BARATA_TIER2
-            or tier1_positiva
-        )
-    ):
+    if (n >= LARGO_MIN_TIER2
+            and _entropia_barata(texto) > UMBRAL_ENTROPIA_BARATA_TIER2) or \
+            score_legacy >= LEGACY_ESCALA_TIER2:
         tier = 2
         for nombre in SENALES_CARAS:
             try:
@@ -425,7 +445,6 @@ def evaluar_opacidad_tiered(texto: str) -> dict:
 
     suma_pesos = sum(PESOS_SENALES[nombre] for nombre in disparadas)
     score_pond = suma_pesos / PESO_TOTAL
-    score_legacy = score_via_rapida_legacy(texto)
     resultado.update({
         "score": max(score_pond, score_legacy),
         "senales_disparadas": disparadas,

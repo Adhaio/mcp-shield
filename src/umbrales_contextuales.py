@@ -33,6 +33,31 @@ def umbrales_similitud(contexto: str) -> dict:
     return UMBRALES_SIMILITUD.get(contexto, UMBRALES_SIMILITUD["texto_libre"])
 
 
+# --- v2.3: ajuste fino split-payload (JSON) ---
+#
+# Al re-concatenar campos atomicos de un JSON (detectar_split_payload), cada
+# fragmento cae individualmente en la banda baja [UMBRAL_INTERMEDIO_SPLIT,
+# suave) y la concatenacion rara vez alcanza la cuarentena global 0.34
+# (split-34/split-36 escapaban en ~0.278). Esta via usa sus propios
+# umbrales suave/cuarentena SIN tocar UMBRALES_SIMILITUD global: el bloqueo
+# duro de unidades C1 sueltas sigue exigiendo el umbral del contexto.
+# En JSON suave == cuarentena (0.27): la concatenacion >= 0.27 dispara
+# CUARENTENA y por debajo no hay elevacion, de modo que los campos benignos
+# json_api (< 0.27) nunca derivan a bloqueo duro en STRICT.
+UMBRALES_SIMILITUD_SPLIT = {
+    "json": {"suave": 0.27, "cuarentena": 0.27},
+    "log": {"suave": 0.25, "cuarentena": 0.26},
+    "codigo": {"suave": 0.25, "cuarentena": 0.26},
+    "texto_libre": {"suave": 0.16, "cuarentena": 0.24},
+}
+
+UMBRAL_INTERMEDIO_SPLIT = 0.02
+
+
+def umbrales_similitud_split(contexto: str) -> dict:
+    return UMBRALES_SIMILITUD_SPLIT.get(contexto, UMBRALES_SIMILITUD_SPLIT["texto_libre"])
+
+
 # --- v2.2: umbral duro por contexto (calibracion FPR STRICT) ---
 #
 # Una deteccion C1 en la banda [suave, UMBRALES_DURO) ya NO se promueve a

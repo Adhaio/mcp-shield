@@ -151,4 +151,5 @@ def test_detectar_split_payload_contrato(escudo: EscudoMCPONP) -> None:
     assert score >= UMBRAL_CUARENTENA
     assert elevacion in ("SOSPECHOSO_CUARENTENA_SUAVE", "CUARENTENA_INYECCION_MCP")
     # < 2 unidades en zona intermedia -> sin evaluacion extra
-    assert escudo.detectar_split_payload([unidades[0], unidades[-1]], [0.02, 0.03]) is None
+    # (v2.3: umbral intermedio 0.02, asi que se usan scores < 0.02)
+    assert escudo.detectar_split_payload([unidades[0], unidades[-1]], [0.01, 0.005]) is None
