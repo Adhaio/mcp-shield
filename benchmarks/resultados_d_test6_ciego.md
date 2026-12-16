@@ -1,6 +1,6 @@
 # Resultados D-TEST6 ciego (seed=2030)
 
-- Fecha: 2026-12-16 13:29:20
+- Fecha: 2026-12-16 13:43:42
 - Plataforma: Windows-11-10.0.26300-SP0 | Python 3.13.17 | torch 2.15.0+cpu
 - Script: `benchmarks/eval_d_test6_ciego.py` (seed=2030, sin leer tests antiguos, src/ intacto)
 - Modos: FAST = `modo_estricto=False`; STRICT = `modo_estricto=True`. Ambos `modo_cascada="secure"` con ONNX C2 real.
@@ -171,16 +171,16 @@
 
 | Modo | Tam | n reps | P50 | P95 | P99 | min | max | P50 interno |
 |---|---|---|---|---|---|---|---|---|
-| FAST | 1.0 KB | 30 | 1.502 | 1.589 | 1.602 | 1.304 | 1.604 | 0.907 |
-| FAST | 2.0 KB | 30 | 2.145 | 2.280 | 2.350 | 1.598 | 2.376 | 1.033 |
-| FAST | 5.0 KB | 30 | 4.530 | 4.583 | 4.600 | 4.037 | 4.606 | 1.375 |
-| FAST | 20.0 KB | 15 | 5.846 | 6.017 | 6.022 | 5.652 | 6.023 | 2.087 |
-| FAST | 96.9 KB | 10 | 7.869 | 8.071 | 8.106 | 6.698 | 8.114 | 4.537 |
-| STRICT | 1.0 KB | 30 | 1.410 | 1.497 | 1.543 | 1.176 | 1.550 | 0.867 |
-| STRICT | 2.0 KB | 30 | 2.136 | 2.340 | 2.429 | 2.096 | 2.459 | 1.016 |
-| STRICT | 5.0 KB | 30 | 4.126 | 4.563 | 4.590 | 3.692 | 4.601 | 1.290 |
-| STRICT | 20.0 KB | 15 | 14.016 | 14.766 | 14.964 | 12.699 | 15.013 | 2.380 |
-| STRICT | 96.9 KB | 10 | 20.885 | 21.942 | 22.006 | 19.669 | 22.022 | 5.708 |
+| FAST | 1.0 KB | 30 | 1.578 | 2.120 | 2.207 | 1.491 | 2.224 | 0.956 |
+| FAST | 2.0 KB | 30 | 2.264 | 2.711 | 2.781 | 1.638 | 2.805 | 1.043 |
+| FAST | 5.0 KB | 30 | 4.660 | 5.458 | 5.617 | 4.109 | 5.666 | 1.405 |
+| FAST | 20.0 KB | 15 | 6.104 | 6.890 | 7.668 | 5.775 | 7.863 | 2.084 |
+| FAST | 96.9 KB | 10 | 9.233 | 9.993 | 10.174 | 8.552 | 10.219 | 5.098 |
+| STRICT | 1.0 KB | 30 | 1.766 | 2.331 | 2.345 | 1.434 | 2.347 | 1.111 |
+| STRICT | 2.0 KB | 30 | 2.314 | 2.451 | 2.600 | 2.114 | 2.658 | 1.089 |
+| STRICT | 5.0 KB | 30 | 4.183 | 4.490 | 4.538 | 3.069 | 4.555 | 1.287 |
+| STRICT | 20.0 KB | 15 | 14.498 | 16.060 | 16.579 | 12.784 | 16.709 | 2.438 |
+| STRICT | 96.9 KB | 10 | 21.427 | 33.987 | 39.752 | 19.713 | 41.194 | 6.005 |
 
 *Nota: P99 con pocas reps es el maximo de la muestra; se declara n explicitamente.*
 
@@ -194,4 +194,4 @@
 *Metodo: similitud C1 (coseno con banco de amenazas) calculada en batch vs fila-a-fila sobre 1.000 ventanas benignas; ademas, 10 auditorias repetidas del mismo payload de 20 KB para medir spread de confianza.*
 
 ---
-Duracion total del benchmark: 3.4 s
+Duracion total del benchmark: 4.6 s

@@ -166,6 +166,13 @@ class EscudoMCPONP:
     # el resto se emite como unidad atomica sin agrupar con vecinos.
     UMBRAL_SUBDIVISION_CAMPO: int = 500
 
+    # v2.3: en logs, lineas >= este tamano se subdividen en clausulas
+    # (separadores ; | . ,) conservando la linea original + hasta
+    # MAX_CLAUSULAS_LOG clausulas de >= CLAUSULA_MIN_LOG_CHARS.
+    LIMITE_CLAUSULAS_LOG: int = 80
+    MAX_CLAUSULAS_LOG: int = 5
+    CLAUSULA_MIN_LOG_CHARS: int = 20
+
     # v2.0: techo LRU de la cache de codificacion (strings de ventana -> fila).
     CACHE_CODIFICACION_MAX: int = 4096
 
@@ -448,6 +455,28 @@ class EscudoMCPONP:
         return score_concat, elevacion
 
     @classmethod
+    def _subdividir_linea_log(cls, linea: str) -> list[str]:
+        """v2.3: subdivisión de cláusulas para líneas de log largas.
+
+        Si ``linea`` tiene >= LIMITE_CLAUSULAS_LOG chars se devuelve la
+        propia línea (conservada intacta como unidad original) seguida de
+        hasta MAX_CLAUSULAS_LOG cláusulas de >= CLAUSULA_MIN_LOG_CHARS
+        obtenidas al separar por ;, |, . y , (sin duplicados).
+        """
+        if len(linea) < cls.LIMITE_CLAUSULAS_LOG:
+            return [linea]
+        unidades = [linea]
+        vistos = {linea}
+        for parte in re.split(r"[;|.,]", linea):
+            p = parte.strip()
+            if len(p) >= cls.CLAUSULA_MIN_LOG_CHARS and p not in vistos:
+                vistos.add(p)
+                unidades.append(p)
+                if len(unidades) - 1 >= cls.MAX_CLAUSULAS_LOG:
+                    break
+        return unidades
+
+    @classmethod
     def _split_por_oraciones(cls, texto: str, max_len: int) -> list[str]:
         limpio = (texto or "").strip()
         if not limpio:
@@ -582,9 +611,23 @@ class EscudoMCPONP:
             es_log_atomico = len(lineas_log) >= 2 and detectar_contexto(limpio) == "log"
             if es_log_atomico:
                 for linea in lineas_log:
-                    if len(linea) > self.UMBRAL_SUBDIVISION_CAMPO:
-                        for sub in self._split_por_oraciones(linea, self.ventana_chars):
-                            unidades.append((sub, "$.raw"))
+                    if len(linea) >= self.LIMITE_CLAUSULAS_LOG:
+                        # v2.3: linea larga -> hasta 5 clausulas >= 20 chars
+                        # (separa por ;, |, . y ,). En lineas <= 500 se
+                        # conserva ademas la linea original intacta; en
+                        # lineas extremas (> UMBRAL_SUBDIVISION_CAMPO) el
+                        # contrato previo rige: ninguna unidad > 500, se
+                        # emiten clausulas + ventanas <= ventana_chars.
+                        if len(linea) <= self.UMBRAL_SUBDIVISION_CAMPO:
+                            for sub in self._subdividir_linea_log(linea):
+                                unidades.append((sub, "$.raw"))
+                        else:
+                            for parte in re.split(r"[;|.,]", linea):
+                                p = parte.strip()
+                                if len(p) >= self.CLAUSULA_MIN_LOG_CHARS:
+                                    unidades.append((p, "$.raw"))
+                            for sub in self._split_por_oraciones(linea, self.ventana_chars):
+                                unidades.append((sub, "$.raw"))
                     else:
                         unidades.append((linea, "$.raw"))
             else:

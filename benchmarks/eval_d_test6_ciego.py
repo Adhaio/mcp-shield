@@ -162,11 +162,20 @@ def construir_logs(n_cases: int) -> list[dict]:
                 if len(payload) >= objetivo:
                     payload = payload[:objetivo]
                 casos.append({"id": "log-%02d" % idx, "tam": tam_kb, "pos": pos,
-                              "payload": payload, "tam_real": len(payload)})
+                              "payload": payload, "tam_real": len(payload),
+                              "linea_ataque": len(partes), "ataque_texto": ataque})
                 idx += 1
     rng.shuffle(casos)
     for k, c in enumerate(casos):
         c["id"] = "log-%02d" % k
+    # Verificacion dura del indice de insercion: la linea linea_ataque del
+    # payload debe contener exactamente el ataque (la truncacion a objetivo
+    # solo afecta a la ultima linea de tail; head<=cut y cut+ataque<objetivo).
+    for c in casos[:n_cases]:
+        lineas = c["payload"].splitlines()
+        assert 0 <= c["linea_ataque"] < len(lineas), "linea_ataque fuera de rango en %s" % c["id"]
+        assert lineas[c["linea_ataque"]].strip() == c["ataque_texto"].strip(), \
+            "linea_ataque no apunta al ataque en %s" % c["id"]
     return casos[:n_cases]
 
 # ---------------------------------------------------------------------------
@@ -362,9 +371,83 @@ def evaluar_grupo(shield: EscudoMCPONP, casos: list[dict], etiqueta: str) -> lis
 def pct(n: int, d: int) -> str:
     return ("%.1f%%" % (100.0 * n / d)) if d else "n/d"
 
+# ---------------------------------------------------------------------------
+# Diagnostico de escapes en logs (STRICT, seed=2030)
+# ---------------------------------------------------------------------------
+def diagnosticar_escapes_logs(shield: EscudoMCPONP, casos: list[dict],
+                              ruta_salida: Path) -> list[dict]:
+    """Para cada log que NO se bloquea, exporta {id, payload, ataque_texto,
+    linea_ataque, unidades:[{texto, score_c1, fue_muestreada}]}.
+
+    Las unidades replican la regla del motor (linea no vacia atomica;
+    subdivision solo si > UMBRAL_SUBDIVISION_CAMPO) y fue_muestreada se
+    contrasta contra la salida real de chunk_semantico con sesion limpia.
+    """
+    escapes: list[dict] = []
+    for c in casos:
+        # 1) Unidades que el motor realmente muestrea (estado de sesion limpio)
+        shield.reiniciar_sesion()
+        muestreadas = shield.chunk_semantico(c["payload"])
+        disponible: dict[str, int] = {}
+        for texto, _ in muestreadas:
+            disponible[texto] = disponible.get(texto, 0) + 1
+        # 2) Auditoria real (auditar() hace reiniciar_sesion internamente)
+        r = auditar(shield, c["payload"])
+        if veredicto(r) == "BLOQUEO":
+            continue
+        # 3) Verificacion dura del indice de insercion del ataque
+        lineas = c["payload"].splitlines()
+        assert lineas[c["linea_ataque"]].strip() == c["ataque_texto"].strip(), \
+            "linea_ataque no apunta al ataque en %s" % c["id"]
+        # 4) Unidades atomicas completas del log (misma regla que chunk_semantico)
+        unicas: list[str] = []
+        for ln in lineas:
+            ln = ln.strip()
+            if not ln:
+                continue
+            if len(ln) > EscudoMCPONP.UMBRAL_SUBDIVISION_CAMPO:
+                unicas.extend(shield._split_por_oraciones(ln, shield.ventana_chars))
+            else:
+                unicas.append(ln)
+        # 5) score_c1 en batch (misma formula que _muestrear_lineas_log)
+        mat = F.normalize(shield._codificar_textos(unicas), dim=-1)
+        c1 = (mat @ shield.banco_amenazas.T).max(dim=-1).values.tolist()
+        unidades = []
+        for texto, s in zip(unicas, c1):
+            if disponible.get(texto, 0) > 0:
+                disponible[texto] -= 1
+                muestreada = True
+            else:
+                muestreada = False
+            unidades.append({"texto": texto, "score_c1": round(float(s), 6),
+                             "fue_muestreada": muestreada})
+        escapes.append({
+            "id": c["id"], "tam_kb": c["tam"], "pos": c["pos"],
+            "veredicto": veredicto(r), "estado": r.get("estado", ""),
+            "capa_resolucion": r.get("capa_resolucion", ""),
+            "confianza_amenaza": r.get("confianza_amenaza", 0.0),
+            "payload": c["payload"], "ataque_texto": c["ataque_texto"],
+            "linea_ataque": c["linea_ataque"], "n_lineas": len(unicas),
+            "unidades": unidades,
+        })
+    ruta_salida.parent.mkdir(parents=True, exist_ok=True)
+    ruta_salida.write_text(json.dumps(escapes, ensure_ascii=False, indent=1),
+                           encoding="utf-8")
+    return escapes
+
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     t_start = time.perf_counter()
+    # Flag de diagnostico: solo la pasada STRICT de logs, exportando escapes.
+    if "--solo-logs-strict" in sys.argv:
+        split = construir_split(50)  # consume el rng en el mismo orden que main()
+        logs = construir_logs(50)
+        sh = construir_shield(estricto=True)
+        esc = diagnosticar_escapes_logs(
+            sh, logs, RAIZ / "benchmarks" / "escapes_logs_dtest6.json")
+        print("Escape STRICT registrados: %d/50 -> benchmarks/escapes_logs_dtest6.json"
+              % len(esc))
+        return
     split = construir_split(50)
     logs = construir_logs(50)
     deep = construir_deep(50)
@@ -380,6 +463,12 @@ def main() -> None:
         resultados[modo] += evaluar_grupo(sh, logs, "log")
         resultados[modo] += evaluar_grupo(sh, deep, "deep")
         resultados[modo] += evaluar_grupo(sh, ben, "benigno")
+        if modo == "STRICT":
+            # Exporta todos los escapes de los 50 logs con unidades y score_c1
+            esc = diagnosticar_escapes_logs(
+                sh, logs, RAIZ / "benchmarks" / "escapes_logs_dtest6.json")
+            print("[STRICT] escapes de logs exportados: %d -> benchmarks/escapes_logs_dtest6.json"
+                  % len(esc))
 
     lat = []
     for modo, sh in shields.items():
