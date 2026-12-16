@@ -9,7 +9,13 @@ codigo (def/class/import/fences/SQL), resto texto_libre.
 import json as _json
 import re
 
-_RE_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}")
+_RE_TIMESTAMP = re.compile(
+    r"(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}"
+    r"|\d{2}/[A-Z][a-z]{2}/\d{4}:\d{2}:\d{2}:\d{2}"
+    r"|^[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\S+\s+\S+\[\d+\]:"
+    r"|^(?:NAMESPACE\s+NAME\s+READY\s+STATUS|\S+\s+\S+\s+\d+/\d+\s+(?:Running|Pending|CrashLoopBackOff|Completed|Error)))",
+    re.MULTILINE,
+)
 _RE_TRACEBACK = re.compile(r"Traceback \(most recent call last\):")
 _RE_FILE_LINE = re.compile(r'File "[^"]+", line \d+')
 _RE_NIVEL_LOG = re.compile(r"\b(ERROR|WARN|WARNING|INFO|DEBUG|FATAL|CRITICAL)\b")

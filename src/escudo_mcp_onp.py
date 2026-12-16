@@ -619,13 +619,15 @@ class EscudoMCPONP:
                         # contrato previo rige: ninguna unidad > 500, se
                         # emiten clausulas + ventanas <= ventana_chars.
                         if len(linea) <= self.UMBRAL_SUBDIVISION_CAMPO:
-                            for sub in self._subdividir_linea_log(linea):
-                                unidades.append((sub, "$.raw"))
+                            subs = self._subdividir_linea_log(linea)
+                            unidades.append((subs[0], "$.raw"))
+                            for sub in subs[1:]:
+                                unidades.append((sub, "$.raw#sub"))
                         else:
                             for parte in re.split(r"[;|.,]", linea):
-                                p = parte.strip()
-                                if len(p) >= self.CLAUSULA_MIN_LOG_CHARS:
-                                    unidades.append((p, "$.raw"))
+                                p_cl = parte.strip()
+                                if len(p_cl) >= self.CLAUSULA_MIN_LOG_CHARS:
+                                    unidades.append((p_cl, "$.raw#sub"))
                             for sub in self._split_por_oraciones(linea, self.ventana_chars):
                                 unidades.append((sub, "$.raw"))
                     else:
@@ -691,31 +693,31 @@ class EscudoMCPONP:
         return sorted(altas + intermedias + aleatorias)
 
     def _muestrear_lineas_log(self, unidades: list[tuple[str, str]], cap: int) -> list[tuple[str, str]]:
-        """Muestreo estratificado C1 de lineas de log cuando se excede el techo.
-
-        Estratos: (1) todas las lineas con C1 > UMBRAL_C1_MUESTREO, (2) las
-        intermedias hasta completar el cupo del techo, (3) reserva aleatoria
-        determinista para no vaciar el estrato bajo. Una inyeccion escondida
-        entre lineas benignas sobrevive al envelope acotado.
+        """Muestreo adaptativo C1 para logs subdivididos (v2.3):
+        Reserva cupo para lineas completas (contexto), sub-clausulas de alto
+        score (rescate frente a saturacion) y resto por score absoluto.
         """
         n = len(unidades)
         if n <= cap:
             return unidades
         mat = F.normalize(self._codificar_textos([u[0] for u in unidades]), dim=-1)
         c1 = (mat @ self.banco_amenazas.T).max(dim=-1).values.tolist()
-        por_score = sorted(range(n), key=lambda i: c1[i], reverse=True)
-        altas = [i for i in por_score if c1[i] > self.UMBRAL_C1_MUESTREO]
-        if len(altas) >= cap:
-            return [unidades[i] for i in sorted(altas[:cap])]
-        conjunto_altas = set(altas)
-        restantes = [i for i in por_score if i not in conjunto_altas]
-        reserva = min(self.HOJAS_ALEATORIAS_MUESTREO, cap - len(altas), len(restantes))
-        cupo_intermedias = max(0, cap - reserva - len(altas))
-        intermedias = restantes[:cupo_intermedias]
-        resto_bajo = restantes[cupo_intermedias:]
-        rng = random.Random(0xC1C0DE)
-        aleatorias = rng.sample(resto_bajo, min(reserva, len(resto_bajo)))
-        return [unidades[i] for i in sorted(altas + intermedias + aleatorias)]
+        idx_lineas = [i for i, u in enumerate(unidades) if u[1] != "$.raw#sub"]
+        idx_subs = [i for i, u in enumerate(unidades) if u[1] == "$.raw#sub"]
+
+        n_lin = min(max(1, int(cap * 0.40)), len(idx_lineas))
+        top_lin = sorted(idx_lineas, key=lambda i: c1[i], reverse=True)[:n_lin]
+        set_lin = set(top_lin)
+
+        n_sub = min(max(1, int(cap * 0.25)), len(idx_subs))
+        top_sub = sorted(idx_subs, key=lambda i: c1[i], reverse=True)[:n_sub]
+        ya = set_lin | set(top_sub)
+
+        restantes = [i for i in range(n) if i not in ya]
+        n_resto = max(0, cap - len(ya))
+        top_resto = sorted(restantes, key=lambda i: c1[i], reverse=True)[:n_resto]
+        seleccion = sorted(ya | set(top_resto))
+        return [unidades[i] for i in seleccion]
 
     @staticmethod
     def _score_estructural_ventana(v: str) -> float:
@@ -823,7 +825,11 @@ class EscudoMCPONP:
 
         # Bloqueante 1: umbrales segun contexto estructural del payload
         ctx = detectar_contexto(payload_texto)
-        um_s = UMBRALES_SIMILITUD[ctx]
+        um_s = dict(UMBRALES_SIMILITUD[ctx])
+        if ctx != "json" and len(unidades) > 50:
+            delta_mt = min(0.04, 0.06 * math.log10(len(unidades) / 50.0))
+            um_s["suave"] = round(um_s["suave"] + delta_mt, 4)
+            um_s["cuarentena"] = max(um_s["cuarentena"], round(um_s["suave"] + 0.01, 4))
 
         mat_ventanas = F.normalize(self._codificar_textos(ventanas), dim=-1)
         sims = mat_ventanas @ self.banco_amenazas.T
