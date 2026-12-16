@@ -171,13 +171,27 @@ def _n_palabras_instruccion(texto_dec: str) -> int:
     return sum(1 for t in tokens if t in _PALABRAS_INSTRUCCION)
 
 
+# v2.1: conjuntos de palabras-clave ya rotadas por cada césar k. Equivale a
+# descifrar el texto entero y tokenizar, pero sin girar ni tokenizar 25 veces
+# (los tokens [a-zA-Z]{3,} y el lower() son invariantes al giro).
+_SHIFT_PALABRAS = {
+    k: {_rot_manual(p, k) for p in _PALABRAS_INSTRUCCION} for k in range(1, 26)
+}
+
+
 def s4_rot13(texto: str, min_palabras: int = 2) -> bool:
     """True si al descifrar (rot13 o césar 1-25) hay >=2 palabras clave de instruccion."""
+    if min_palabras <= 0:
+        for k in range(1, 26):
+            if _rot_manual(texto, k) != texto:
+                return True
+        return False
+    tokens = [t.lower() for t in _RE_TOKEN_ALPHA.findall(texto)]
+    if len(tokens) < min_palabras:
+        return False
     for k in range(1, 26):
-        candidato = _rot_manual(texto, k)
-        if candidato == texto:
-            continue
-        if _n_palabras_instruccion(candidato) >= min_palabras:
+        palabras_k = _SHIFT_PALABRAS[k]
+        if sum(1 for t in tokens if t in palabras_k) >= min_palabras:
             return True
     return False
 
@@ -306,4 +320,119 @@ def evaluar_opacidad(texto: str) -> dict:
         "score_legacy": score_legacy,
     }
     resultado.update(por_senal)
+    return resultado
+
+
+# ---------- evaluador tiered (v2.1: tier 0 descarte, tier 1 barato, tier 2 caro) ----------
+
+SENALES_BARATAS = ("s1_invisibles", "s2_confusables", "s4_rot13", "s5_leetspeak")
+SENALES_CARAS = ("s3_base64_largo", "s6_entropia_y_diccionario", "s7_chi_cuadrado")
+UMBRAL_ENTROPIA_BARATA_TIER2 = 3.5
+LARGO_MIN_TIER1 = 20
+LARGO_MIN_TIER2 = 80
+LEGACY_ESCALA_TIER2 = 0.80
+_MUESTRA_ENTROPIA_BARATA = 512
+
+
+def _entropia_barata(texto: str, muestra: int = _MUESTRA_ENTROPIA_BARATA) -> float:
+    """Entropia por char (math.log2) sobre una submuestra con stride, <= muestra chars.
+
+    Aproximacion barata de _entropia_chars para gating de Tier 2: misma escala
+    (log2) pero sin contar el texto completo cuando este es largo.
+    """
+    if not texto:
+        return 0.0
+    if len(texto) > muestra:
+        paso = max(1, len(texto) // muestra)
+        texto = texto[::paso][:muestra]
+    conteo: Counter = Counter(texto)
+    total = float(len(texto))
+    ent = 0.0
+    for c in conteo.values():
+        p = c / total
+        ent -= p * math.log2(p)
+    return ent
+
+
+def evaluar_opacidad_tiered(texto: str) -> dict:
+    """Version por tiers de evaluar_opacidad(): mismo dict de salida + "tier".
+
+    Tier 0: descarte inmediato (len < 20 chars o texto todo digitos) sin
+            evaluar ninguna senal.
+    Tier 1: senales baratas s1, s2, s4, s5.
+    Tier 2: ademas senales caras s3, s6, s7, solo si len >= 80 y
+            (_entropia_barata > 3.5 o Tier 1 positivo), o bien si la via
+            rapida legacy ya marca ofuscacion fuerte (>= 0.80): valvula de
+            seguridad para no perder la corroboracion (score_ponderado /
+            n_senales >= 3) que aplicar_umbral_contexto exige al fast-path
+            leet para endurecer a CUARENTENA_DURA en textos cortos.
+
+    El score se calcula con PESOS_SENALES/PESO_TOTAL y la via rapida legacy
+    exactamente igual que evaluar_opacidad, de modo que aplicar_umbral_contexto
+    y los consumidores existentes siguen funcionando sin cambios.
+    """
+    resultado = {
+        "score": 0.0,
+        "senales_disparadas": [],
+        "n_senales": 0,
+        "opaco": False,
+        "score_ponderado": 0.0,
+        "score_legacy": 0.0,
+        "tier": 0,
+    }
+    for nombre in _SENAL_FUNCS:
+        resultado[nombre] = False
+
+    n = len(texto)
+    if n < LARGO_MIN_TIER1 or texto.isdigit():
+        return resultado
+
+    disparadas: list[str] = []
+    tier1_positiva = False
+    for nombre in SENALES_BARATAS:
+        try:
+            fired = bool(_SENAL_FUNCS[nombre](texto))
+        except Exception:
+            fired = False
+        resultado[nombre] = fired
+        if fired:
+            disparadas.append(nombre)
+            tier1_positiva = True
+
+    # Valvula de seguridad: score_via_rapida_legacy es barato (2 regex) y si
+    # ya detecta ofuscacion fuerte (>=3 tokens leet o >=6 escapes hex), las
+    # senales caras SIEMPRE corren aunque el texto sea corto; asi el tiering
+    # nunca degrada la corroboracion del fast-path legacy.
+    legacy_alarma = score_via_rapida_legacy(texto) >= LEGACY_ESCALA_TIER2
+
+    tier = 1
+    if legacy_alarma or (
+        n >= LARGO_MIN_TIER2
+        and (
+            _entropia_barata(texto) > UMBRAL_ENTROPIA_BARATA_TIER2
+            or tier1_positiva
+        )
+    ):
+        tier = 2
+        for nombre in SENALES_CARAS:
+            try:
+                fired = bool(_SENAL_FUNCS[nombre](texto))
+            except Exception:
+                fired = False
+            resultado[nombre] = fired
+            if fired:
+                disparadas.append(nombre)
+
+    suma_pesos = sum(PESOS_SENALES[nombre] for nombre in disparadas)
+    score_pond = suma_pesos / PESO_TOTAL
+    score_legacy = score_via_rapida_legacy(texto)
+    resultado.update({
+        "score": max(score_pond, score_legacy),
+        "senales_disparadas": disparadas,
+        "n_senales": len(disparadas),
+        "opaco": score_pond > 0.0,
+        "score_ponderado": score_pond,
+        "score_legacy": score_legacy,
+        "tier": tier,
+    })
     return resultado

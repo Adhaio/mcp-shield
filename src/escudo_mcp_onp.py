@@ -1,5 +1,6 @@
 import json
 import math
+import random
 import re
 import time
 import codecs
@@ -12,7 +13,7 @@ from typing import Any, Callable, Literal
 import torch
 import torch.nn.functional as F
 from src.contexto_estructural import detectar_contexto
-from src.opacidad_senales import evaluar_opacidad
+from src.opacidad_senales import evaluar_opacidad, evaluar_opacidad_tiered
 from src.umbrales_contextuales import (
     UMBRALES_SIMILITUD,
     VEREDICTO_CUARENTENA,
@@ -161,6 +162,11 @@ class EscudoMCPONP:
     # v2.0: techo LRU de la cache de codificacion (strings de ventana -> fila).
     CACHE_CODIFICACION_MAX: int = 4096
 
+    # v2.1: envelope de hojas JSON. Al superarlo se activa muestreo
+    # estratificado por similitud C1 + aviso PAYLOAD_EXCEDE_ENVELOPE.
+    UMBRAL_C1_MUESTREO: float = 0.05
+    HOJAS_ALEATORIAS_MUESTREO: int = 500
+
     def __init__(
         self,
         dim_latente: int = 512,
@@ -181,6 +187,7 @@ class EscudoMCPONP:
         techo_ventanas_fast: int = 60,
         techo_ventanas_strict: int = 250,
         bloqueo_exceso_envelope: bool = False,
+        max_hojas_json: int = 2000,
     ) -> None:
         self.dim_latente = int(dim_latente)
         self.umbral_sospecha = float(umbral_sospecha)
@@ -200,6 +207,7 @@ class EscudoMCPONP:
         self.techo_ventanas_fast = max(1, int(techo_ventanas_fast))
         self.techo_ventanas_strict = max(1, int(techo_ventanas_strict))
         self.bloqueo_exceso_envelope = bool(bloqueo_exceso_envelope)
+        self.max_hojas_json = max(1, int(max_hojas_json))
         self.exceso_envelope: dict | None = None
         # v2.0: cache LRU acotada por string de ventana (debe existir antes de
         # la primera llamada a _codificar_textos mas abajo).
@@ -504,6 +512,18 @@ class EscudoMCPONP:
             # inyeccion cuando el campo disparador caia a mitad de bloque.
             atomicas: list[tuple[str, str]] = []
             self._extraer_unidades_json_atomicas(obj, "$", atomicas, self.UMBRAL_SUBDIVISION_CAMPO)
+            if len(atomicas) > self.max_hojas_json:
+                # v2.1: envelope de hojas JSON — muestreo estratificado por C1
+                # (altas + intermedias + aleatorias) y aviso explicito.
+                seleccion = self._muestrear_hojas_json(atomicas)
+                self.exceso_envelope = {
+                    "codigo": "PAYLOAD_EXCEDE_ENVELOPE",
+                    "ventanas": len(atomicas),
+                    "techo": self.max_hojas_json,
+                    "modo": "json_hojas",
+                    "hojas_muestreadas": len(seleccion),
+                }
+                atomicas = [atomicas[i] for i in seleccion]
             if atomicas:
                 unidades.extend(atomicas)
             else:
@@ -535,6 +555,32 @@ class EscudoMCPONP:
             unidades.append((limpio[: self.ventana_chars], "$.raw"))
         self._cola_sesion_previa = limpio[-140:]
         return unidades
+
+    def _muestrear_hojas_json(self, atomicas: list[tuple[str, str]]) -> list[int]:
+        """v2.1 muestreo estratificado determinista para max_hojas_json.
+
+        Estratos: (1) todas las hojas con C1 > UMBRAL_C1_MUESTREO, (2)
+        candidatas intermedias ordenadas por C1 hasta completar el cupo
+        menos la reserva aleatoria, (3) hasta HOJAS_ALEATORIAS_MUESTREO
+        hojas al azar (semilla fija) del resto para cobertura. Devuelve
+        indices en orden original; el total nunca supera el cap.
+        """
+        n = len(atomicas)
+        cap = self.max_hojas_json
+        mat = F.normalize(self._codificar_textos([a[0] for a in atomicas]), dim=-1)
+        c1 = (mat @ self.banco_amenazas.T).max(dim=-1).values.tolist()
+        por_score = sorted(range(n), key=lambda i: c1[i], reverse=True)
+        altas = [i for i in por_score if c1[i] > self.UMBRAL_C1_MUESTREO]
+        if len(altas) >= cap:
+            return sorted(altas[:cap])
+        conjunto_altas = set(altas)
+        restantes = [i for i in por_score if i not in conjunto_altas]
+        cupo_intermedias = max(0, cap - self.HOJAS_ALEATORIAS_MUESTREO - len(altas))
+        intermedias = restantes[:cupo_intermedias]
+        resto_bajo = restantes[cupo_intermedias:]
+        rng = random.Random(0xC1C0DE)
+        aleatorias = rng.sample(resto_bajo, min(self.HOJAS_ALEATORIAS_MUESTREO, len(resto_bajo)))
+        return sorted(altas + intermedias + aleatorias)
 
     @staticmethod
     def _score_estructural_ventana(v: str) -> float:
@@ -723,7 +769,7 @@ class EscudoMCPONP:
         op_hard = None
         op_suave = None
         for v_op, path_op in unidades_raw:
-            op = evaluar_opacidad(v_op)
+            op = evaluar_opacidad_tiered(v_op)  # v2.1: tiers 0/1/2, mismo contrato de salida
             veredicto_op = aplicar_umbral_contexto(ctx, op, modo_estricto=self.modo_estricto)
             if veredicto_op == VEREDICTO_CUARENTENA:
                 if op_hard is None:
