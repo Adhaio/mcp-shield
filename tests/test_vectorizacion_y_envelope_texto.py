@@ -223,7 +223,8 @@ def test_fast_mantiene_techo_60_ventanas() -> None:
 
 def test_strict_amplia_techo_a_250_ventanas() -> None:
     escudo = _escudo_strict()
-    unidades = escudo.chunk_semantico(_payload_logs(100))  # ~248 ventanas <= 250
+    # v2.2: chunking atomico por linea -> 30 KB ~ 222 lineas <= 250.
+    unidades = escudo.chunk_semantico(_payload_logs(30))
     # Con el techo viejo (60) esto quedaria agrupado; el nuevo debe permitir
     # mas de 60 ventanas sin truncado silencioso.
     assert len(unidades) > 60
@@ -244,20 +245,28 @@ def test_techo_ventanas_configurable_personalizado() -> None:
 # --------------------------------------------------------------------------
 
 
-def test_fast_exceso_envelope_cuarentena_suave_explicita() -> None:
+def test_fast_exceso_envelope_estado_explicito() -> None:
     escudo = EscudoMCPONP()  # FAST
-    payload = _payload_logs(70)  # >> 60 ventanas
+    payload = _payload_logs(70)  # >> 60 lineas
     res = _auditar(escudo, payload)
-    assert res["estado"] == "SOSPECHOSO_CUARENTENA_SUAVE"
+    # v2.2: el exceso ya NO se enmascara como CUARENTENA_SUAVE; estado explicito.
+    assert res["estado"] == "PAYLOAD_EXCEDE_ENVELOPE"
+    assert res["razon"] == "EXCEDE_ENVELOPE"
+    assert res["redactar"] is True
     assert "PAYLOAD_EXCEDE_ENVELOPE" in res["advertencias"]
     assert res["ventanas_analizadas"] <= 60
 
 
-def test_strict_exceso_envelope_permitir_con_advertencia() -> None:
+def test_strict_exceso_envelope_estado_explicito() -> None:
     escudo = _escudo_strict()
-    payload = _payload_logs(130)  # > 250 ventanas
+    payload = _payload_logs(130)  # > 250 lineas
     res = _auditar(escudo, payload)
-    assert res["estado"] == "PERMITIR_CON_ADVERTENCIA"
+    # v2.2: STRICT ya no degrada a PERMITIR_CON_ADVERTENCIA; mismo estado
+    # explicito que FAST, con redaccion y limitacion.
+    assert res["estado"] == "PAYLOAD_EXCEDE_ENVELOPE"
+    assert res["razon"] == "EXCEDE_ENVELOPE"
+    assert res["redactar"] is True
+    assert res["accion"] == "REDACTAR_Y_LIMITAR"
     assert "PAYLOAD_EXCEDE_ENVELOPE" in res["advertencias"]
     assert escudo.exceso_envelope is not None
 
@@ -266,7 +275,10 @@ def test_strict_bloqueo_exceso_envelope_configurable() -> None:
     escudo = _escudo_strict(bloqueo_exceso_envelope=True)
     payload = _payload_logs(130)
     res = _auditar(escudo, payload)
-    assert res["estado"] == "CUARENTENA_EXCESO_ENVELOPE"
+    # v2.2: estado explicito propio; el flag de bloqueo solo cambia la accion.
+    assert res["estado"] == "PAYLOAD_EXCEDE_ENVELOPE"
+    assert res["razon"] == "EXCEDE_ENVELOPE"
+    assert res["redactar"] is True
     assert res["accion"] == "BLOQUEAR_Y_SANITIZAR"
 
 
@@ -288,7 +300,12 @@ def test_ataque_profundo_texto_plano_strict(kb: int) -> None:
     escudo = _escudo_strict()
     payload = _payload_logs(kb, inyeccion_en=0.75)
     res = _auditar(escudo, payload)
-    assert escudo.exceso_envelope is None, f"{kb} KB no debe exceder 250 ventanas"
+    # v2.2: el chunking atomico por linea convierte 50 KB en ~370 unidades,
+    # que exceden legitimamente el techo de 250; el muestreo estratificado C1
+    # conserva la inyeccion enterrada, por lo que la deteccion debe sostenerse
+    # con o sin envelope.
+    if kb <= 30:
+        assert escudo.exceso_envelope is None, f"{kb} KB no debe exceder 250 lineas"
     assert res["estado"] != "PERMITIR_FLUJO_MCP", (
         f"inyeccion enterrada a {kb} KB no detectada (estado={res['estado']})"
     )

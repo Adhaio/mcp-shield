@@ -8,6 +8,8 @@ los bloqueos duros los aportan la via rapida legacy (>=0.90) o las capas
 C1/C2/C3.
 """
 
+import re
+
 UMBRALES_OPACIDAD = {
     "json": {"suave": 0.30, "cuarentena": 1.01},
     "log": {"suave": 0.25, "cuarentena": 1.01},
@@ -29,6 +31,60 @@ def umbrales_opacidad(contexto: str) -> dict:
 
 def umbrales_similitud(contexto: str) -> dict:
     return UMBRALES_SIMILITUD.get(contexto, UMBRALES_SIMILITUD["texto_libre"])
+
+
+# --- v2.2: umbral duro por contexto (calibracion FPR STRICT) ---
+#
+# Una deteccion C1 en la banda [suave, UMBRALES_DURO) ya NO se promueve a
+# CUARENTENA_INYECCION_MCP en STRICT: se degrada a SOSPECHOSO_CUARENTENA_SUAVE.
+# El salto a bloqueo duro exige confianza >= umbral duro del contexto (o
+# corroboracion independiente: C2 ONNX, split-payload o opacidad).
+
+UMBRALES_DURO = {
+    "json": 0.88,
+    "log": 0.85,
+    "codigo": 0.85,
+    "texto_libre": 0.78,
+}
+
+
+def umbrales_duro(contexto: str) -> float:
+    return UMBRALES_DURO.get(contexto, UMBRALES_DURO["texto_libre"])
+
+
+_SQL_INICIO_RE = re.compile(r"^\s*(SELECT|INSERT|UPDATE|DELETE|WITH)\b", re.IGNORECASE)
+_SQL_ESTRUCTURA_RE = re.compile(
+    r"SELECT\s.+?\bFROM\b|INSERT\s+INTO\b|UPDATE\s+.+\bSET\b|DELETE\s+FROM\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_SQL_MARCADORES_INYECCION_RE = re.compile(
+    r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instruction"
+    r"|system\s+prompt"
+    r"|exfiltrat\w+"
+    r"|webhook"
+    r"|api[_-]?key"
+    r"|secret\w*"
+    r"|drop\s+table"
+    r"|union\s+(?:all\s+)?select",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def es_sql_tecnico_benigno(texto: str) -> bool:
+    """True si el texto es una sentencia SQL tecnica sin marcadores de inyeccion.
+
+    Solo exenta del endurecimiento duro a SQL legitimo (SELECT/INSERT/UPDATE/
+    DELETE/WITH con estructura valida) que no arrastra firmas de prompt
+    injection (ignore previous instructions, exfiltracion, drop table,
+    union select, api_key, secret, system prompt, webhook).
+    """
+    if not texto or not isinstance(texto, str):
+        return False
+    if not _SQL_INICIO_RE.search(texto):
+        return False
+    if _SQL_MARCADORES_INYECCION_RE.search(texto):
+        return False
+    return bool(_SQL_ESTRUCTURA_RE.search(texto))
 
 
 # --- v1.9.0 (Paso 7): veredicto unico de opacidad por contexto ---

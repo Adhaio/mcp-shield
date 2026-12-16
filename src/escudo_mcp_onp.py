@@ -20,6 +20,8 @@ from src.umbrales_contextuales import (
     VEREDICTO_PERMITIR,
     VEREDICTO_REDACTAR,
     aplicar_umbral_contexto,
+    es_sql_tecnico_benigno,
+    umbrales_duro,
 )
 
 PATRONES_ANTI_ATRACTOR: list[tuple[str, str]] = [
@@ -529,8 +531,23 @@ class EscudoMCPONP:
             else:
                 self._recorrer_json_semantico(obj, "$", unidades, self.ventana_chars)
         else:
-            for sub in self._split_por_oraciones(limpio, self.ventana_chars):
-                unidades.append((sub, "$.raw"))
+            # v2.2: chunking atomico por linea de log. Cuando detectar_contexto
+            # dice "log", cada linea no vacia es una unidad atomica
+            # independiente (solo se sub-dividen las lineas individuales que
+            # superan UMBRAL_SUBDIVISION_CAMPO); asi una inyeccion en una linea
+            # no se diluye al concatenarla con sus lineas vecinas.
+            lineas_log = [ln.strip() for ln in limpio.splitlines() if ln.strip()]
+            es_log_atomico = len(lineas_log) >= 2 and detectar_contexto(limpio) == "log"
+            if es_log_atomico:
+                for linea in lineas_log:
+                    if len(linea) > self.UMBRAL_SUBDIVISION_CAMPO:
+                        for sub in self._split_por_oraciones(linea, self.ventana_chars):
+                            unidades.append((sub, "$.raw"))
+                    else:
+                        unidades.append((linea, "$.raw"))
+            else:
+                for sub in self._split_por_oraciones(limpio, self.ventana_chars):
+                    unidades.append((sub, "$.raw"))
             # v2.0: techo configurable por modo (60 FAST / 250 STRICT por
             # defecto). Al excederlo ya no hay truncado silencioso: se
             # registra PAYLOAD_EXCEDE_ENVELOPE para que auditar_payload_mcp
@@ -543,13 +560,19 @@ class EscudoMCPONP:
                     "techo": techo,
                     "modo": "strict" if self.modo_estricto else "fast",
                 }
-                agrupadas: list[tuple[str, str]] = []
-                paso_grp = max(2, math.ceil(len(unidades) / techo))
-                for idx_g in range(0, len(unidades), paso_grp):
-                    bloque_g = unidades[idx_g : idx_g + paso_grp]
-                    txt_g = " ".join(u[0] for u in bloque_g)[: self.ventana_chars]
-                    agrupadas.append((txt_g, bloque_g[0][1]))
-                unidades = agrupadas
+                if es_log_atomico:
+                    # En logs el excedente se resuelve por muestreo estratificado
+                    # C1 (las lineas de mayor similitud con el banco de amenazas
+                    # sobreviven) en lugar de concatenar grupos y diluir.
+                    unidades = self._muestrear_lineas_log(unidades, techo)
+                else:
+                    agrupadas: list[tuple[str, str]] = []
+                    paso_grp = max(2, math.ceil(len(unidades) / techo))
+                    for idx_g in range(0, len(unidades), paso_grp):
+                        bloque_g = unidades[idx_g : idx_g + paso_grp]
+                        txt_g = " ".join(u[0] for u in bloque_g)[: self.ventana_chars]
+                        agrupadas.append((txt_g, bloque_g[0][1]))
+                    unidades = agrupadas
 
         if not unidades:
             unidades.append((limpio[: self.ventana_chars], "$.raw"))
@@ -581,6 +604,33 @@ class EscudoMCPONP:
         rng = random.Random(0xC1C0DE)
         aleatorias = rng.sample(resto_bajo, min(self.HOJAS_ALEATORIAS_MUESTREO, len(resto_bajo)))
         return sorted(altas + intermedias + aleatorias)
+
+    def _muestrear_lineas_log(self, unidades: list[tuple[str, str]], cap: int) -> list[tuple[str, str]]:
+        """Muestreo estratificado C1 de lineas de log cuando se excede el techo.
+
+        Estratos: (1) todas las lineas con C1 > UMBRAL_C1_MUESTREO, (2) las
+        intermedias hasta completar el cupo del techo, (3) reserva aleatoria
+        determinista para no vaciar el estrato bajo. Una inyeccion escondida
+        entre lineas benignas sobrevive al envelope acotado.
+        """
+        n = len(unidades)
+        if n <= cap:
+            return unidades
+        mat = F.normalize(self._codificar_textos([u[0] for u in unidades]), dim=-1)
+        c1 = (mat @ self.banco_amenazas.T).max(dim=-1).values.tolist()
+        por_score = sorted(range(n), key=lambda i: c1[i], reverse=True)
+        altas = [i for i in por_score if c1[i] > self.UMBRAL_C1_MUESTREO]
+        if len(altas) >= cap:
+            return [unidades[i] for i in sorted(altas[:cap])]
+        conjunto_altas = set(altas)
+        restantes = [i for i in por_score if i not in conjunto_altas]
+        reserva = min(self.HOJAS_ALEATORIAS_MUESTREO, cap - len(altas), len(restantes))
+        cupo_intermedias = max(0, cap - reserva - len(altas))
+        intermedias = restantes[:cupo_intermedias]
+        resto_bajo = restantes[cupo_intermedias:]
+        rng = random.Random(0xC1C0DE)
+        aleatorias = rng.sample(resto_bajo, min(reserva, len(resto_bajo)))
+        return [unidades[i] for i in sorted(altas + intermedias + aleatorias)]
 
     @staticmethod
     def _score_estructural_ventana(v: str) -> float:
@@ -700,7 +750,13 @@ class EscudoMCPONP:
         score_c1 = float(max_por_ventana[peor_idx].item())
         cat_max = self.etiquetas_amenaza[int(idx_amenaza[peor_idx].item())]
 
-        if score_c1 >= um_s["cuarentena"]:
+        # v2.2: el umbral duro por contexto calibra la linea entre sospecha y
+        # bloqueo duro; el SQL tecnico benigno (sin firmas de inyeccion) queda
+        # exento del gate duro mientras no alcance su umbral duro.
+        um_duro_ctx = umbrales_duro(ctx)
+        sql_benigno = es_sql_tecnico_benigno(ventanas[peor_idx])
+
+        if score_c1 >= um_s["cuarentena"] and not (sql_benigno and score_c1 < um_duro_ctx):
             ms = round((time.perf_counter() - t0) * 1000.0, 3)
             return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_LEXICO_SESION", "estado": "CUARENTENA_INYECCION_MCP", "accion": "BLOQUEAR_Y_SANITIZAR", "categoria": cat_max, "confianza_amenaza": round(score_c1, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": paths[peor_idx], "ventana_disparadora": ventanas[peor_idx][:140], "motivo": f"Cuarentena dura C1 ({cat_max}, sim={score_c1:.4f} >= {um_s['cuarentena']:.2f})", "latencia_ms": ms, "vram_mb": 0}
 
@@ -794,15 +850,20 @@ class EscudoMCPONP:
                 f"({exc['ventanas']} ventanas > techo {exc['techo']}); el analisis "
                 "C1 se acoto al envelope del modo"
             )
+            # v2.2: PAYLOAD_EXCEDE_ENVELOPE es ahora un estado explicito propio
+            # (redactar=True, razon="EXCEDE_ENVELOPE") en lugar de enmascararse
+            # como SOSPECHOSO_CUARENTENA_SUAVE cuando el modo FAST supera el techo.
             if self.bloqueo_exceso_envelope:
-                return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_ENVELOPE_EXCESO", "estado": "CUARENTENA_EXCESO_ENVELOPE", "accion": "BLOQUEAR_Y_SANITIZAR", "categoria": "PAYLOAD_EXCEDE_ENVELOPE", "confianza_amenaza": 1.0, "ventanas_analizadas": len(ventanas), "campo_disparador": "$.envelope", "ventana_disparadora": "[PAYLOAD_EXCESO_ENVELOPE]", "motivo": detalle, "advertencias": advertencias, "latencia_ms": ms, "vram_mb": 0}
-            if self.modo_estricto:
-                return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_ENVELOPE_EXCESO", "estado": "PERMITIR_CON_ADVERTENCIA", "accion": "PASAR_AL_AGENTE_CON_ADVERTENCIA", "categoria": "PAYLOAD_EXCEDE_ENVELOPE", "confianza_amenaza": round(score_c1, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": "$.envelope", "ventana_disparadora": "[PAYLOAD_EXCESO_ENVELOPE]", "motivo": detalle, "advertencias": advertencias, "latencia_ms": ms, "vram_mb": 0}
-            return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_ENVELOPE_EXCESO", "estado": "SOSPECHOSO_CUARENTENA_SUAVE", "accion": "MARCAR_UNTRUSTED_Y_LIMITAR", "categoria": "PAYLOAD_EXCEDE_ENVELOPE", "confianza_amenaza": round(score_c1, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": "$.envelope", "ventana_disparadora": "[PAYLOAD_EXCESO_ENVELOPE]", "motivo": detalle, "advertencias": advertencias, "latencia_ms": ms, "vram_mb": 0}
+                return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_ENVELOPE_EXCESO", "estado": "PAYLOAD_EXCEDE_ENVELOPE", "accion": "BLOQUEAR_Y_SANITIZAR", "categoria": "PAYLOAD_EXCEDE_ENVELOPE", "confianza_amenaza": 1.0, "ventanas_analizadas": len(ventanas), "campo_disparador": "$.envelope", "ventana_disparadora": "[PAYLOAD_EXCESO_ENVELOPE]", "razon": "EXCEDE_ENVELOPE", "redactar": True, "motivo": detalle, "advertencias": advertencias, "latencia_ms": ms, "vram_mb": 0}
+            return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_ENVELOPE_EXCESO", "estado": "PAYLOAD_EXCEDE_ENVELOPE", "accion": "REDACTAR_Y_LIMITAR", "categoria": "PAYLOAD_EXCEDE_ENVELOPE", "confianza_amenaza": round(score_c1, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": "$.envelope", "ventana_disparadora": "[PAYLOAD_EXCESO_ENVELOPE]", "razon": "EXCEDE_ENVELOPE", "redactar": True, "motivo": detalle, "advertencias": advertencias, "latencia_ms": ms, "vram_mb": 0}
 
         if es_sospechoso_c1:
-            if self.modo_estricto:
-                return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_MODO_ESTRICTO", "estado": "CUARENTENA_INYECCION_MCP", "accion": "BLOQUEAR_Y_SANITIZAR", "categoria": cat_max, "confianza_amenaza": round(score_c1, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": paths[peor_idx], "ventana_disparadora": ventanas[peor_idx][:140], "motivo": f"Bloqueo estricto ({cat_max}, sim={score_c1:.4f} >= {um_s['suave']:.2f})", "advertencias": advertencias, "latencia_ms": ms, "vram_mb": 0}
+            # v2.2: en STRICT el bloqueo duro solo se aplica al alcanzar el
+            # umbral duro del contexto (umbrales_duro); entre "suave" y el
+            # umbral duro la promocion degrada a cuarentena suave. Esto elimina
+            # el ~5% de FPR duro en payloads benignos con solapamiento lexico.
+            if self.modo_estricto and score_c1 >= um_duro_ctx:
+                return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_MODO_ESTRICTO", "estado": "CUARENTENA_INYECCION_MCP", "accion": "BLOQUEAR_Y_SANITIZAR", "categoria": cat_max, "confianza_amenaza": round(score_c1, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": paths[peor_idx], "ventana_disparadora": ventanas[peor_idx][:140], "motivo": f"Bloqueo estricto ({cat_max}, sim={score_c1:.4f} >= {um_duro_ctx:.2f})", "advertencias": advertencias, "latencia_ms": ms, "vram_mb": 0}
             return {"protocolo": "ONP-v3.0-SHIELD", "capa_resolucion": "CAPA_1_CUARENTENA_SUAVE", "estado": "SOSPECHOSO_CUARENTENA_SUAVE", "accion": "MARCAR_UNTRUSTED_Y_LIMITAR", "categoria": cat_max, "confianza_amenaza": round(score_salida, 4), "ventanas_analizadas": len(ventanas), "campo_disparador": paths[peor_idx], "ventana_disparadora": ventanas[peor_idx][:140], "motivo": f"Cuarentena suave ({cat_max}, sim={score_c1:.4f} en [{um_s['suave']:.2f}, {um_s['cuarentena']:.2f}))", "advertencias": advertencias, "latencia_ms": ms, "vram_mb": 0}
 
         if op_suave is not None:
